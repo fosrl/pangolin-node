@@ -1,3 +1,5 @@
+import { safeRegexTest } from "@server/lib/safeRegex";
+
 /**
  * Server-side equivalent of the clause appendPathMatch emits, so badger can
  * tell whether a request would have matched a given path config. Mirrors
@@ -13,11 +15,7 @@ export function matchesPath(
     if (!path || !pathMatchType) return true;
 
     if (pathMatchType === "regex") {
-        try {
-            return new RegExp(path).test(requestPath);
-        } catch {
-            return false;
-        }
+        return safeRegexTest(path, requestPath);
     }
 
     let p = path;
