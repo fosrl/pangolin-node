@@ -21,6 +21,10 @@ import { matchesPath } from "@server/lib/traefik/rule";
 import { rewriteRequestPath } from "@server/lib/traefik/middleware";
 import config from "@server/lib/config";
 import { isIpInCidr, stripPortFromHost } from "@server/lib/ip";
+import {
+    decideLoginRedirect,
+    renderLoginLinkPage
+} from "@server/lib/loginRedirects";
 import { response } from "@server/lib/response";
 import logger from "@server/logger";
 import HttpCode from "@server/types/HttpCode";
@@ -105,6 +109,13 @@ type EmailOnlyUserData = {
     email: string;
 };
 
+// Badger answers the client with this instead of its default 401
+type ClientErrorResponse = {
+    statusCode: number;
+    contentType?: string;
+    body: string;
+};
+
 export type VerifyUserResponse = {
     valid: boolean;
     headerAuthChallenged?: boolean;
@@ -115,6 +126,7 @@ export type VerifyUserResponse = {
     userData?: BasicUserData;
     pangolinVersion?: string;
     dontStripSession?: boolean;
+    clientError?: ClientErrorResponse;
 };
 
 export async function verifyResourceSession(
@@ -675,7 +687,13 @@ export async function verifyResourceSession(
                         "Resource session invalid due to org policy:",
                         accessPolicy.error
                     );
-                    return notAllowed(res, redirectPath, resource.orgId);
+                    return loginRequired(
+                        res,
+                        redirectPath,
+                        resource,
+                        parsedBody.data,
+                        clientIp
+                    );
                 }
 
                 if (
@@ -901,7 +919,13 @@ export async function verifyResourceSession(
             parsedBody.data
         );
 
-        return notAllowed(res, redirectPath, resource.orgId);
+        return loginRequired(
+            res,
+            redirectPath,
+            resource,
+            parsedBody.data,
+            clientIp
+        );
     } catch (e) {
         console.error(e);
         return next(
@@ -1029,32 +1053,74 @@ export type LoginPage = {
     domainId: string | null;
 };
 
+// Denies a request that needs a login. Browsers are redirected to the login
+// page, unless the request can't use it or the client was sent there too often.
+async function loginRequired(
+    res: Response,
+    redirectPath: string | undefined,
+    resource: Resource,
+    request: VerifyResourceSessionSchema,
+    clientIp: string | undefined
+) {
+    if (!redirectPath) {
+        return notAllowed(res);
+    }
+
+    const decision = decideLoginRedirect(
+        request,
+        clientIp,
+        resource.resourceId
+    );
+    if (decision === "deny") {
+        return notAllowed(res);
+    }
+    if (decision === "link") {
+        const endpoint = await getLoginEndpoint(resource.orgId);
+        return notAllowedWithClientError(res, {
+            statusCode: HttpCode.UNAUTHORIZED,
+            contentType: "text/html; charset=utf-8",
+            body: renderLoginLinkPage(`${endpoint}${redirectPath}`)
+        });
+    }
+    return notAllowed(res, redirectPath, resource.orgId);
+}
+
+async function getLoginEndpoint(orgId?: string): Promise<string> {
+    const loginPage: LoginPage | null = await getOrgLoginPage(orgId);
+    const managed = config.getRawConfig().managed;
+
+    if (loginPage && loginPage.domainId && loginPage.fullDomain) {
+        const method = managed?.endpoint.startsWith("https") ? "https" : "http";
+        return `${method}://${loginPage.fullDomain}`;
+    }
+    return managed?.redirect_endpoint || managed?.endpoint || "";
+}
+
+function notAllowedWithClientError(
+    res: Response,
+    clientError: ClientErrorResponse
+) {
+    return response<VerifyUserResponse>(res, {
+        data: {
+            valid: false,
+            clientError,
+            pangolinVersion: APP_VERSION_PREPEND
+        },
+        success: true,
+        error: false,
+        message: "Access denied",
+        status: HttpCode.OK
+    });
+}
+
 async function notAllowed(
     res: Response,
     redirectPath?: string,
     orgId?: string
 ) {
-    let loginPage: LoginPage | null = null;
-    loginPage = await getOrgLoginPage(orgId);
-
-    let redirectUrl: string | undefined = undefined;
-    if (redirectPath) {
-        let endpoint: string;
-
-        if (loginPage && loginPage.domainId && loginPage.fullDomain) {
-            const secure = config
-                .getRawConfig()
-                .managed?.endpoint.startsWith("https");
-            const method = secure ? "https" : "http";
-            endpoint = `${method}://${loginPage.fullDomain}`;
-        } else {
-            endpoint =
-                config.getRawConfig().managed?.redirect_endpoint ||
-                config.getRawConfig().managed?.endpoint ||
-                "";
-        }
-        redirectUrl = `${endpoint}${redirectPath}`;
-    }
+    const redirectUrl = redirectPath
+        ? `${await getLoginEndpoint(orgId)}${redirectPath}`
+        : undefined;
 
     const data = {
         data: {
@@ -1330,27 +1396,9 @@ async function headerAuthChallenged(
     redirectPath?: string,
     orgId?: string
 ) {
-    let loginPage: LoginPage | null = null;
-    loginPage = await getOrgLoginPage(orgId);
-
-    let redirectUrl: string | undefined = undefined;
-    if (redirectPath) {
-        let endpoint: string;
-
-        if (loginPage && loginPage.domainId && loginPage.fullDomain) {
-            const secure = config
-                .getRawConfig()
-                .managed?.endpoint.startsWith("https");
-            const method = secure ? "https" : "http";
-            endpoint = `${method}://${loginPage.fullDomain}`;
-        } else {
-            endpoint =
-                config.getRawConfig().managed?.redirect_endpoint ||
-                config.getRawConfig().managed?.endpoint ||
-                "";
-        }
-        redirectUrl = `${endpoint}${redirectPath}`;
-    }
+    const redirectUrl = redirectPath
+        ? `${await getLoginEndpoint(orgId)}${redirectPath}`
+        : undefined;
 
     const data = {
         data: {
